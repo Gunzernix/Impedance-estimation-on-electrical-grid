@@ -1,0 +1,15 @@
+﻿grid_id,node_id,is_root,node_kind
+1545,0,1,substation
+1545,58,0,substation
+1545,21,0,substation
+1545,19,0,consumer_group
+1545,50,0,substation
+1545,44,0,substation
+1545,37,0,consumer_group
+1545,42,0,consumer_group
+1545,48,0,consumer_group
+1545,56,0,consumer_group
+1545,76,0,substation
+1545,69,0,consumer_group
+1545,74,0,consumer_group
+1545,83,0,consumer_group

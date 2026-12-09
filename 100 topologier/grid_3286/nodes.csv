@@ -1,0 +1,17 @@
+﻿grid_id,node_id,is_root,node_kind
+3286,0,1,substation
+3286,44,0,substation
+3286,38,0,substation
+3286,22,0,substation
+3286,20,0,consumer_group
+3286,26,0,consumer_group
+3286,31,0,consumer_group
+3286,36,0,consumer_group
+3286,42,0,consumer_group
+3286,75,0,substation
+3286,69,0,substation
+3286,63,0,substation
+3286,61,0,consumer_group
+3286,67,0,consumer_group
+3286,73,0,consumer_group
+3286,82,0,substation

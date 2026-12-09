@@ -1,0 +1,5 @@
+﻿grid_id,node_id,is_root,node_kind
+2483,0,1,substation
+2483,6,0,consumer_group
+2483,14,0,consumer_group
+2483,22,0,consumer_group

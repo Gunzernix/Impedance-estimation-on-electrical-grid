@@ -1,0 +1,11 @@
+﻿grid_id,node_id,is_root,node_kind
+1307,0,1,substation
+1307,36,0,substation
+1307,15,0,substation
+1307,13,0,consumer_group
+1307,25,0,substation
+1307,23,0,consumer_group
+1307,29,0,consumer_group
+1307,34,0,consumer_group
+1307,49,0,substation
+1307,47,0,consumer_group

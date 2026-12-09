@@ -1,0 +1,12 @@
+﻿grid_id,node_id,is_root,node_kind
+1281,0,1,substation
+1281,25,0,substation
+1281,19,0,substation
+1281,17,0,consumer_group
+1281,23,0,consumer_group
+1281,38,0,substation
+1281,36,0,consumer_group
+1281,57,0,substation
+1281,55,0,consumer_group
+1281,72,0,substation
+1281,70,0,consumer_group

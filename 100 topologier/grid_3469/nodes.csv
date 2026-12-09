@@ -1,0 +1,14 @@
+﻿grid_id,node_id,is_root,node_kind
+3469,0,1,substation
+3469,33,0,substation
+3469,24,0,substation
+3469,17,0,consumer_group
+3469,22,0,consumer_group
+3469,31,0,consumer_group
+3469,65,0,substation
+3469,43,0,consumer_group
+3469,48,0,consumer_group
+3469,53,0,consumer_group
+3469,58,0,consumer_group
+3469,63,0,consumer_group
+3469,70,0,consumer_group

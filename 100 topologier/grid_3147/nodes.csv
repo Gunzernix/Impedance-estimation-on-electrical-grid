@@ -1,0 +1,14 @@
+﻿grid_id,node_id,is_root,node_kind
+3147,0,1,substation
+3147,67,0,substation
+3147,49,0,substation
+3147,21,0,substation
+3147,19,0,consumer_group
+3147,38,0,substation
+3147,36,0,substation
+3147,33,0,consumer_group
+3147,42,0,consumer_group
+3147,47,0,consumer_group
+3147,55,0,consumer_group
+3147,60,0,consumer_group
+3147,65,0,consumer_group

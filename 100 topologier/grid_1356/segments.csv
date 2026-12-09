@@ -1,0 +1,6 @@
+﻿grid_id,edge_id,position,cable_id,length_m,type_description_raw,description_status,r_raw,x_raw
+1356,1,1,3,438.545913166494,4X150 PEX AL/SE,as_recorded,0.0903404581122978,0.0298211220953216
+1356,2,1,21,263.72358204092,4X150 PEX AL/SE,as_recorded,0.0543270579004295,0.0179332035787826
+1356,3,1,9,136.24341383688,Asset,unknown,0.0,0.0
+1356,4,1,14,4.3381257949805,Asset,unknown,0.0,0.0
+1356,5,1,26,43.8360409705816,Asset,unknown,0.0,0.0

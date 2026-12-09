@@ -1,0 +1,10 @@
+﻿grid_id,node_id,is_root,node_kind
+3354,0,1,substation
+3354,8,0,substation
+3354,17,0,consumer_group
+3354,23,0,consumer_group
+3354,57,0,substation
+3354,51,0,substation
+3354,44,0,consumer_group
+3354,49,0,consumer_group
+3354,55,0,consumer_group

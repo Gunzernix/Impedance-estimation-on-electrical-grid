@@ -1,0 +1,4 @@
+﻿grid_id,edge_id,position,cable_id,length_m,type_description_raw,description_status,r_raw,x_raw
+2483,1,1,4,113.443574922524,Asset,unknown,0.0,0.0
+2483,2,1,12,30.4707848859347,Asset,unknown,0.0,0.0
+2483,3,1,20,131.21904624146,Asset,unknown,0.0,0.0

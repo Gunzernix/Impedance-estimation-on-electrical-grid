@@ -1,0 +1,15 @@
+﻿grid_id,node_id,is_root,node_kind
+3433,0,1,substation
+3433,28,0,substation
+3433,16,0,substation
+3433,19,0,junction_box
+3433,22,0,consumer_group
+3433,26,0,consumer_group
+3433,65,0,substation
+3433,59,0,substation
+3433,53,0,substation
+3433,47,0,substation
+3433,51,0,consumer_group
+3433,57,0,consumer_group
+3433,63,0,consumer_group
+3433,70,0,consumer_group

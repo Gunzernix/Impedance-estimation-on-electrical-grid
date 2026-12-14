@@ -26,6 +26,7 @@ from sklearn.metrics import (
 # --------------------------------------------------
 
 TEST_SIZES = (0.65, 0.40, 0.15)
+SMALL_TEST_SIZE = 0.005      # separate reference with only 0.5% held out
 N_SIMULATIONS = 1000          # number of seeds
 BASE_SEED = 0                # seeds = BASE_SEED, ..., BASE_SEED + N_SIMULATIONS - 1
 
@@ -510,20 +511,37 @@ for test_size in TEST_SIZES:
     ))
 
 
+# Separate reference: evaluate the model while holding out only 0.5%.
+small_test_accuracy = []
+small_test_sizes = []
+for seed in seeds:
+    small_metrics, _, _, small_test_idx, _ = run_one_seed(
+        seed,
+        SMALL_TEST_SIZE,
+        calculate_impedance=False,
+    )
+    small_test_accuracy.append(small_metrics["accuracy"])
+    small_test_sizes.append(len(small_test_idx))
+
+print(
+    f"\\nTEST_SIZE={SMALL_TEST_SIZE:.1%}: "
+    f"mean held-out segments={np.mean(small_test_sizes):.1f}, "
+    f"mean accuracy={np.mean(small_test_accuracy):.2%}"
+)
+
+
 # --------------------------------------------------
 # Step 6: Visualisation
 # --------------------------------------------------
 
 COLORS = {0.65: "#0072B2", 0.40: "#D55E00", 0.15: "#009E73"}
 LABELS = {size: f"TEST_SIZE={size:.0%}" for size in TEST_SIZES}
+COLORS[SMALL_TEST_SIZE] = "#CC79A7"
+LABELS[SMALL_TEST_SIZE] = f"TEST_SIZE={SMALL_TEST_SIZE:.1%}"
 
 
-def plot_histograms(column, title, xlabel, bins=50, reference_lines=None):
-    """Overlay all test sizes with common histogram bin edges."""
-    values_by_size = {
-        size: metrics_by_size[size][column].to_numpy(dtype=float)
-        for size in TEST_SIZES
-    }
+def plot_histograms(values_by_size, title, xlabel, bins=50):
+    """Plot test-size distributions with common histogram bin edges."""
     finite_values = [v[np.isfinite(v)] for v in values_by_size.values()
                      if np.isfinite(v).any()]
     if not finite_values:
@@ -531,23 +549,9 @@ def plot_histograms(column, title, xlabel, bins=50, reference_lines=None):
     histogram_values = np.concatenate(finite_values)
     bin_edges = np.histogram_bin_edges(histogram_values, bins=bins)
 
-    # Include reference-line means only when setting the accuracy plot range.
-    # Leave the MSE histogram axes unchanged when no references are supplied.
-    axis_limits = None
-    if reference_lines:
-        x_values = [histogram_values]
-        for _, reference_by_size, _ in reference_lines:
-            x_values.append(np.asarray([
-                np.mean(reference_by_size[size]) for size in TEST_SIZES
-            ], dtype=float))
-        x_values = np.concatenate(x_values)
-        x_min, x_max = np.nanmin(x_values), np.nanmax(x_values)
-        x_padding = max(0.03 * (x_max - x_min), 0.005)
-        axis_limits = (x_min - x_padding, x_max + x_padding)
-
     fig, ax = plt.subplots(figsize=(13, 6))
-    for size in TEST_SIZES:
-        values = values_by_size[size]
+    for size, raw_values in values_by_size.items():
+        values = np.asarray(raw_values, dtype=float)
         values = values[np.isfinite(values)]
         if len(values) == 0:
             continue
@@ -556,38 +560,40 @@ def plot_histograms(column, title, xlabel, bins=50, reference_lines=None):
         ax.hist(values, bins=bin_edges, color=color, alpha=0.28,
                 edgecolor=color, label=f"{LABELS[size]} (mean={mean:.4g})")
         ax.axvline(mean, color=color, linestyle="--", linewidth=1.8)
-        if reference_lines:
-            for name, reference_by_size, linestyle in reference_lines:
-                reference_mean = np.mean(reference_by_size[size])
-                ax.axvline(
-                    reference_mean,
-                    color=color,
-                    linestyle=linestyle,
-                    linewidth=1.8,
-                    label=f"{LABELS[size]} {name}={reference_mean:.4g}",
-                )
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Number of seeds")
     ax.set_title(title)
-    if axis_limits is not None:
-        ax.set_xlim(*axis_limits)
-    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1))
+    ax.legend(fontsize=9)
     ax.grid(axis="y", alpha=0.3)
-    fig.tight_layout(rect=(0, 0, 0.77, 1))
+    fig.tight_layout()
     plt.show()
 
 
-# 6.1: Distribution of accuracy across seeds
+# 6.1: Model accuracy across seeds
 plot_histograms(
-    "accuracy", f"Cable type accuracy across {N_SIMULATIONS} random splits",
+    {
+        size: metrics_by_size[size]["accuracy"].to_numpy(dtype=float)
+        for size in TEST_SIZES
+    },
+    f"Cable type accuracy across {N_SIMULATIONS} random splits",
     "Accuracy", bins=50,
-    reference_lines=[
-        ("lower baseline", lower_baseline_by_size, ":"),
-        ("upper reference", upper_baseline_by_size, "-.")
-    ],
 )
 
-# 6.2: Bias per cable type (predicted share - actual share)
+# 6.2: Lower random baseline across seeds
+plot_histograms(
+    lower_baseline_by_size,
+    f"Lower random baseline across {N_SIMULATIONS} random splits",
+    "Accuracy", bins=50,
+)
+
+# 6.3: Synthetic Markov reference across seeds
+plot_histograms(
+    upper_baseline_by_size,
+    f"Synthetic Markov reference across {N_SIMULATIONS} random splits",
+    "Accuracy", bins=50,
+)
+
+# 6.4: Bias per cable type (predicted share - actual share)
 actual_type_counts = np.bincount(code[known_idx], minlength=K)
 class_order = sorted(
     cable_types,
@@ -615,7 +621,7 @@ ax.grid(axis="x", alpha=0.3)
 plt.tight_layout()
 plt.show()
 
-# 6.3: Show each confusion matrix in its own figure
+# 6.5: Show each confusion matrix in its own figure
 matrix_indices = [type_pos[t] for t in class_order]
 matrix_y_labels = [
     f"({i}) {t} (n={actual_type_counts[type_pos[t]]})"
@@ -647,7 +653,7 @@ for size in TEST_SIZES:
     plt.show()
 
 
-# 6.4: Mean width of 95% Wald confidence intervals for Markov probabilities
+# 6.6: Mean width of 95% Wald confidence intervals for Markov probabilities
 ci_class_order = class_order.copy()
 
 # Manual ordering requested for the confidence-interval matrix only:
@@ -687,8 +693,20 @@ for size in TEST_SIZES:
     plt.show()
 
 
-# 6.5: MSE for resistance and reactance
-plot_histograms("mse_r", "MSE of resistance across seeds",
-                "MSE resistance (ohm^2)", bins=50)
-plot_histograms("mse_x", "MSE of reactance across seeds",
-                "MSE reactance (ohm^2)", bins=50)
+# 6.7: MSE for resistance and reactance
+plot_histograms(
+    {
+        size: metrics_by_size[size]["mse_r"].to_numpy(dtype=float)
+        for size in TEST_SIZES
+    },
+    "MSE of resistance across seeds",
+    "MSE resistance (ohm^2)", bins=50,
+)
+plot_histograms(
+    {
+        size: metrics_by_size[size]["mse_x"].to_numpy(dtype=float)
+        for size in TEST_SIZES
+    },
+    "MSE of reactance across seeds",
+    "MSE reactance (ohm^2)", bins=50,
+)

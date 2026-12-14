@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from pathlib import Path
 import matplotlib.pyplot as plt
+from scipy.stats import t
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     accuracy_score, confusion_matrix,
@@ -293,6 +294,22 @@ def run_one_seed(
     row_tot = counts.sum(axis=1, keepdims=True)
     P = np.divide(counts, row_tot, out=np.full_like(counts, np.nan), where=row_tot > 0)
     row_ok = ~np.isnan(P).all(axis=1)
+
+    # Approximate 95% Wald confidence intervals for each transition probability.
+    z = 1.96
+    n_transitions = row_tot.astype(float)
+    p_values = np.nan_to_num(P)
+    standard_error = np.sqrt(
+        p_values * (1 - p_values) / np.maximum(n_transitions, 1)
+    )
+    wald_lower = np.where(
+        n_transitions > 0, p_values - z * standard_error, np.nan
+    )
+    wald_upper = np.where(
+        n_transitions > 0, p_values + z * standard_error, np.nan
+    )
+    wald_width = wald_upper - wald_lower
+
     P0 = np.nan_to_num(P)
 
     # Overall training distribution (fallback)
@@ -367,7 +384,7 @@ def run_one_seed(
         "mse_x": mse_x,
     }
 
-    return metrics, bias_cls, cm, test_idx
+    return metrics, bias_cls, cm, test_idx, wald_width
 # --------------------------------------------------
 # Step 4: Monte Carlo loops for each test size
 # --------------------------------------------------
@@ -379,19 +396,22 @@ cm_by_size = {}
 per_class_by_size = {}
 lower_baseline_by_size = {}
 upper_baseline_by_size = {}
+wald_width_by_size = {}
 
 for test_size in TEST_SIZES:
     print(f"\\nRunning {N_SIMULATIONS} simulations with TEST_SIZE={test_size:.0%}")
     results, bias_list = [], []
     lower_baseline_accuracies = []
     upper_baseline_accuracies = []
+    wald_width_list = []
     cm_total = np.zeros((K, K))
 
     for seed in seeds:
-        metrics, b_cls, cm, test_idx = run_one_seed(seed, test_size)
+        metrics, b_cls, cm, test_idx, wald_width = run_one_seed(seed, test_size)
         results.append(metrics)
         bias_list.append(b_cls)
         cm_total += cm
+        wald_width_list.append(wald_width)
 
         # Lower reference: random independent guesses using global cable-type
         # frequencies, e.g. 354 / 1284 for a type occurring 354 times.
@@ -405,7 +425,7 @@ for test_size in TEST_SIZES:
 
         # Upper reference: hide labels from a fully synthetic Markov dataset
         # and reconstruct them with the same train/test procedure as the model.
-        upper_metrics, _, _, _ = run_one_seed(
+        upper_metrics, _, _, _, _ = run_one_seed(
             seed,
             test_size,
             truth_code=synthetic_code,
@@ -422,6 +442,17 @@ for test_size in TEST_SIZES:
     cm_by_size[test_size] = cm_total
     lower_baseline_by_size[test_size] = np.asarray(lower_baseline_accuracies)
     upper_baseline_by_size[test_size] = np.asarray(upper_baseline_accuracies)
+    wald_width_array = np.asarray(wald_width_list)
+    valid_width_count = np.isfinite(wald_width_array).sum(axis=0)
+    mean_wald_width = np.divide(
+        np.nansum(wald_width_array, axis=0),
+        valid_width_count,
+        out=np.full((K, K), np.nan),
+        where=valid_width_count > 0,
+    )
+    wald_width_by_size[test_size] = pd.DataFrame(
+        mean_wald_width, index=cable_types, columns=cable_types
+    )
 
     print(f"Ran {N_SIMULATIONS} simulations")
     print(f"Mean test-set size: {metrics_df['n_test'].mean():.1f}")
@@ -448,19 +479,24 @@ for test_size in TEST_SIZES:
         "p97.5": metrics_df.quantile(0.975),
         "max": metrics_df.max(),
     })
-    summary["ci95_mean_halfwidth"] = 1.96 * summary["std"] / np.sqrt(N_SIMULATIONS)
+    sample_count = metrics_df.count()
+    critical_value = t.ppf(0.975, df=sample_count - 1)
+    standard_error = summary["std"] / np.sqrt(sample_count)
+    summary["ci95_lower"] = summary["mean"] - critical_value * standard_error
+    summary["ci95_upper"] = summary["mean"] + critical_value * standard_error
+    summary["ci95_mean_halfwidth"] = critical_value * standard_error
     pd.set_option("display.float_format", lambda v: f"{v:.6f}")
     pd.set_option("display.width", 200)
 
     print(f"\\n=== Summary for TEST_SIZE={test_size:.0%} ===")
     print(summary.loc[
         ["accuracy"],
-        ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
+        ["mean", "std", "ci95_lower", "ci95_upper"]
     ])
     print("\\n=== Impedance error ===")
     cols = ["mse_r", "mse_x"]
     print(summary.loc[
-        cols, ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
+        cols, ["mean", "std", "ci95_lower", "ci95_upper"]
     ].to_string(float_format=lambda v: f"{v:.4e}"))
 
     per_class_by_size[test_size] = pd.DataFrame({
@@ -611,7 +647,47 @@ for size in TEST_SIZES:
     plt.show()
 
 
-# 6.4: MSE for resistance and reactance
+# 6.4: Mean width of 95% Wald confidence intervals for Markov probabilities
+ci_class_order = class_order.copy()
+
+# Manual ordering requested for the confidence-interval matrix only:
+# swap (20) with (22), then swap (21) with the new (22).
+ci_class_order[19], ci_class_order[21] = (
+    ci_class_order[21], ci_class_order[19]
+)
+ci_class_order[20], ci_class_order[21] = (
+    ci_class_order[21], ci_class_order[20]
+)
+ci_y_labels = [
+    f"({i}) {t} (n={actual_type_counts[type_pos[t]]})"
+    for i, t in enumerate(ci_class_order, start=1)
+]
+
+for size in TEST_SIZES:
+    ordered_width = wald_width_by_size[size].reindex(
+        index=ci_class_order, columns=ci_class_order
+    )
+
+    fig, ax = plt.subplots(figsize=(max(10, K * 0.8), max(8, K * 0.65)))
+    im = ax.imshow(
+        ordered_width.to_numpy(),
+        cmap="viridis",
+        aspect="auto",
+        interpolation="nearest",
+    )
+    ax.set_xticks(np.arange(K), matrix_x_labels, rotation=45, ha="right")
+    ax.set_yticks(np.arange(K), ci_y_labels)
+    ax.set_xlabel("Next cable type")
+    ax.set_ylabel("Previous cable type")
+    ax.set_title(
+        f"Mean width of 95% Wald confidence intervals, {LABELS[size]}"
+    )
+    fig.colorbar(im, ax=ax, label="Mean confidence interval width")
+    plt.tight_layout()
+    plt.show()
+
+
+# 6.5: MSE for resistance and reactance
 plot_histograms("mse_r", "MSE of resistance across seeds",
                 "MSE resistance (ohm^2)", bins=50)
 plot_histograms("mse_x", "MSE of reactance across seeds",

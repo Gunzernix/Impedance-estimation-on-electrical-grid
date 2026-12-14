@@ -220,11 +220,66 @@ print(f"Segments in processing order: {len(order)} / {n_total}")
 # Step 3: One simulation (one seed)
 # --------------------------------------------------
 
-def run_one_seed(seed, test_size):
+all_idx = np.arange(n_total)
 
-    # 3.1: Split known segments into training (Y) and test (X)
+# Fixed empirical cable-type distribution for the lower random baseline.
+global_counts = np.bincount(code[known_idx], minlength=K)
+global_dist = global_counts / global_counts.sum()
+
+# Estimate one transition matrix from all real segments with known cable types.
+known_transition_mask = (
+    has_prev
+    & (code[order] >= 0)
+    & (code[prev_safe] >= 0)
+)
+global_transition_counts = np.zeros((K, K))
+np.add.at(
+    global_transition_counts,
+    (code[prev[known_transition_mask]], code[order[known_transition_mask]]),
+    1,
+)
+global_row_totals = global_transition_counts.sum(axis=1, keepdims=True)
+global_P = np.divide(
+    global_transition_counts,
+    global_row_totals,
+    out=np.full_like(global_transition_counts, np.nan),
+    where=global_row_totals > 0,
+)
+
+
+def generate_synthetic_codes(seed):
+    """Generate one fully labelled synthetic dataset from the global Markov model."""
+    rng = np.random.default_rng(seed)
+    synthetic_code = np.full(n_total, -1, dtype=int)
+
+    for cur, prv in zip(order, prev):
+        if prv >= 0 and not np.isnan(global_P[synthetic_code[prv]]).all():
+            probabilities = global_P[synthetic_code[prv]]
+        else:
+            # Start each root branch from the empirical cable-type distribution.
+            probabilities = global_dist
+
+        synthetic_code[cur] = rng.choice(K, p=probabilities)
+
+    return synthetic_code
+
+
+SYNTHETIC_DATA_SEED = BASE_SEED + 9_000_000
+synthetic_code = generate_synthetic_codes(SYNTHETIC_DATA_SEED)
+print("Generated synthetic cable labels for the upper reference.")
+
+
+def run_one_seed(
+    seed,
+    test_size,
+    truth_code=code,
+    split_pool=known_idx,
+    calculate_impedance=True,
+):
+
+    # 3.1: Split the selected labelled segments into training (Y) and test (X)
     train_idx, test_idx = train_test_split(
-        known_idx, test_size=test_size, random_state=seed, shuffle=True
+        split_pool, test_size=test_size, random_state=seed, shuffle=True
     )
     is_train = np.zeros(n_total, dtype=bool)
     is_train[train_idx] = True
@@ -232,7 +287,7 @@ def run_one_seed(seed, test_size):
     # 3.2: Count transitions where BOTH segments are in the training set
     m = has_prev & is_train[order] & is_train[prev_safe[np.arange(len(order))]]
     counts = np.zeros((K, K))
-    np.add.at(counts, (code[prev[m]], code[order[m]]), 1)
+    np.add.at(counts, (truth_code[prev[m]], truth_code[order[m]]), 1)
 
     # 3.3: MLE: P(C_i | C_{i-1}); rows without data stay NaN
     row_tot = counts.sum(axis=1, keepdims=True)
@@ -241,11 +296,10 @@ def run_one_seed(seed, test_size):
     P0 = np.nan_to_num(P)
 
     # Overall training distribution (fallback)
-    train_dist = np.bincount(code[train_idx], minlength=K) / len(train_idx)
-    majority = int(np.argmax(train_dist))
+    train_dist = np.bincount(truth_code[train_idx], minlength=K) / len(train_idx)
 
     # 3.4: Reconstruct in BFS order by sampling from each probability vector
-    resolved = np.where(is_train, code, -1)
+    resolved = np.where(is_train, truth_code, -1)
     pred = np.full(n_total, -1)
     prediction_rng = np.random.default_rng(seed + 1_000_000)
 
@@ -270,7 +324,7 @@ def run_one_seed(seed, test_size):
 
     # 3.5: Evaluate on the test set (only reconstructed segments)
     te = test_idx[pred[test_idx] >= 0]
-    y_true, y_pred = code[te], pred[te]
+    y_true, y_pred = truth_code[te], pred[te]
     labels = list(range(K))
 
     cm = confusion_matrix(y_true, y_pred, labels=labels)
@@ -278,37 +332,42 @@ def run_one_seed(seed, test_size):
 
     bias_cls = pred_n / len(te) - act_n / len(te)
 
-    # 3.6: Impedance error (constants estimated from the training set only)
-    v = is_train & (length_arr > 0) & (r_arr > 0) & (x_arr > 0)
-    cnt = np.bincount(code[v], minlength=K)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r_const = np.divide(
-            np.bincount(code[v], weights=(r_arr / length_arr)[v], minlength=K),
-            cnt, out=np.full(K, np.nan), where=cnt > 0)
-        x_const = np.divide(
-            np.bincount(code[v], weights=(x_arr / length_arr)[v], minlength=K),
-            cnt, out=np.full(K, np.nan), where=cnt > 0)
+    mse_r = mse_x = np.nan
+    if calculate_impedance:
+        # Impedance constants are estimated from the real training set only.
+        v = is_train & (length_arr > 0) & (r_arr > 0) & (x_arr > 0)
+        cnt = np.bincount(truth_code[v], minlength=K)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r_const = np.divide(
+                np.bincount(
+                    truth_code[v], weights=(r_arr / length_arr)[v], minlength=K
+                ),
+                cnt, out=np.full(K, np.nan), where=cnt > 0)
+            x_const = np.divide(
+                np.bincount(
+                    truth_code[v], weights=(x_arr / length_arr)[v], minlength=K
+                ),
+                cnt, out=np.full(K, np.nan), where=cnt > 0)
 
-    r_hat = r_const[y_pred] * length_arr[te]
-    x_hat = x_const[y_pred] * length_arr[te]
-    ok = (
-        (length_arr[te] > 0) & ~np.isnan(r_arr[te]) & ~np.isnan(x_arr[te])
-        & ~np.isnan(r_hat) & ~np.isnan(x_hat)
-    )
-    mse_r = np.mean((r_hat[ok] - r_arr[te][ok]) ** 2)
-    mse_x = np.mean((x_hat[ok] - x_arr[te][ok]) ** 2)
+        r_hat = r_const[y_pred] * length_arr[te]
+        x_hat = x_const[y_pred] * length_arr[te]
+        ok = (
+            (length_arr[te] > 0) & ~np.isnan(r_arr[te]) & ~np.isnan(x_arr[te])
+            & ~np.isnan(r_hat) & ~np.isnan(x_hat)
+        )
+        mse_r = np.mean((r_hat[ok] - r_arr[te][ok]) ** 2)
+        mse_x = np.mean((x_hat[ok] - x_arr[te][ok]) ** 2)
 
     metrics = {
         "seed": seed,
         "n_test": len(test_idx),
         "coverage": len(te) / len(test_idx),
         "accuracy": accuracy_score(y_true, y_pred),
-        "baseline_accuracy": np.mean(y_true == majority),   # always guess most common type
         "mse_r": mse_r,
         "mse_x": mse_x,
     }
 
-    return metrics, bias_cls, cm
+    return metrics, bias_cls, cm, test_idx
 # --------------------------------------------------
 # Step 4: Monte Carlo loops for each test size
 # --------------------------------------------------
@@ -318,17 +377,42 @@ metrics_by_size = {}
 bias_by_size = {}
 cm_by_size = {}
 per_class_by_size = {}
+lower_baseline_by_size = {}
+upper_baseline_by_size = {}
 
 for test_size in TEST_SIZES:
     print(f"\\nRunning {N_SIMULATIONS} simulations with TEST_SIZE={test_size:.0%}")
     results, bias_list = [], []
+    lower_baseline_accuracies = []
+    upper_baseline_accuracies = []
     cm_total = np.zeros((K, K))
 
     for seed in seeds:
-        metrics, b_cls, cm = run_one_seed(seed, test_size)
+        metrics, b_cls, cm, test_idx = run_one_seed(seed, test_size)
         results.append(metrics)
         bias_list.append(b_cls)
         cm_total += cm
+
+        # Lower reference: random independent guesses using global cable-type
+        # frequencies, e.g. 354 / 1284 for a type occurring 354 times.
+        baseline_rng = np.random.default_rng(seed + 2_000_000)
+        random_predictions = baseline_rng.choice(
+            K, size=len(test_idx), p=global_dist
+        )
+        lower_baseline_accuracies.append(
+            accuracy_score(code[test_idx], random_predictions)
+        )
+
+        # Upper reference: hide labels from a fully synthetic Markov dataset
+        # and reconstruct them with the same train/test procedure as the model.
+        upper_metrics, _, _, _ = run_one_seed(
+            seed,
+            test_size,
+            truth_code=synthetic_code,
+            split_pool=all_idx,
+            calculate_impedance=False,
+        )
+        upper_baseline_accuracies.append(upper_metrics["accuracy"])
 
     metrics_df = pd.DataFrame(results).set_index("seed")
     bias_df = pd.DataFrame(bias_list, index=list(seeds), columns=cable_types)
@@ -336,12 +420,24 @@ for test_size in TEST_SIZES:
     metrics_by_size[test_size] = metrics_df
     bias_by_size[test_size] = bias_df
     cm_by_size[test_size] = cm_total
+    lower_baseline_by_size[test_size] = np.asarray(lower_baseline_accuracies)
+    upper_baseline_by_size[test_size] = np.asarray(upper_baseline_accuracies)
 
     print(f"Ran {N_SIMULATIONS} simulations")
     print(f"Mean test-set size: {metrics_df['n_test'].mean():.1f}")
     evaluated_n = (metrics_df["n_test"] * metrics_df["coverage"]).round()
     print(f"Mean evaluated test segments: {evaluated_n.mean():.1f}")
     print(f"Mean coverage: {metrics_df['coverage'].mean():.1%}")
+    print(
+        f"Lower random baseline accuracy: "
+        f"{np.mean(lower_baseline_accuracies):.2%} "
+        f"(std {np.std(lower_baseline_accuracies, ddof=1):.2%})"
+    )
+    print(
+        f"Upper synthetic Markov reference accuracy: "
+        f"{np.mean(upper_baseline_accuracies):.2%} "
+        f"(std {np.std(upper_baseline_accuracies, ddof=1):.2%})"
+    )
 
     summary = pd.DataFrame({
         "mean": metrics_df.mean(),
@@ -358,7 +454,7 @@ for test_size in TEST_SIZES:
 
     print(f"\\n=== Summary for TEST_SIZE={test_size:.0%} ===")
     print(summary.loc[
-        ["accuracy", "baseline_accuracy"],
+        ["accuracy"],
         ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
     ])
     print("\\n=== Impedance error ===")
@@ -366,12 +462,6 @@ for test_size in TEST_SIZES:
     print(summary.loc[
         cols, ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
     ].to_string(float_format=lambda v: f"{v:.4e}"))
-
-    gain = metrics_df["accuracy"] - metrics_df["baseline_accuracy"]
-    print(
-        f"\\nAccuracy gain over majority-class baseline: "
-        f"{gain.mean() * 100:.2f} pp (std {gain.std(ddof=1) * 100:.2f} pp)"
-    )
 
     per_class_by_size[test_size] = pd.DataFrame({
         "bias_mean": bias_df.mean(),
@@ -392,7 +482,7 @@ COLORS = {0.65: "#0072B2", 0.40: "#D55E00", 0.15: "#009E73"}
 LABELS = {size: f"TEST_SIZE={size:.0%}" for size in TEST_SIZES}
 
 
-def plot_histograms(column, title, xlabel, bins=50):
+def plot_histograms(column, title, xlabel, bins=50, reference_lines=None):
     """Overlay all test sizes with common histogram bin edges."""
     values_by_size = {
         size: metrics_by_size[size][column].to_numpy(dtype=float)
@@ -402,9 +492,24 @@ def plot_histograms(column, title, xlabel, bins=50):
                      if np.isfinite(v).any()]
     if not finite_values:
         return
-    bin_edges = np.histogram_bin_edges(np.concatenate(finite_values), bins=bins)
+    histogram_values = np.concatenate(finite_values)
+    bin_edges = np.histogram_bin_edges(histogram_values, bins=bins)
 
-    fig, ax = plt.subplots(figsize=(10, 6))
+    # Include reference-line means only when setting the accuracy plot range.
+    # Leave the MSE histogram axes unchanged when no references are supplied.
+    axis_limits = None
+    if reference_lines:
+        x_values = [histogram_values]
+        for _, reference_by_size, _ in reference_lines:
+            x_values.append(np.asarray([
+                np.mean(reference_by_size[size]) for size in TEST_SIZES
+            ], dtype=float))
+        x_values = np.concatenate(x_values)
+        x_min, x_max = np.nanmin(x_values), np.nanmax(x_values)
+        x_padding = max(0.03 * (x_max - x_min), 0.005)
+        axis_limits = (x_min - x_padding, x_max + x_padding)
+
+    fig, ax = plt.subplots(figsize=(13, 6))
     for size in TEST_SIZES:
         values = values_by_size[size]
         values = values[np.isfinite(values)]
@@ -415,19 +520,35 @@ def plot_histograms(column, title, xlabel, bins=50):
         ax.hist(values, bins=bin_edges, color=color, alpha=0.28,
                 edgecolor=color, label=f"{LABELS[size]} (mean={mean:.4g})")
         ax.axvline(mean, color=color, linestyle="--", linewidth=1.8)
+        if reference_lines:
+            for name, reference_by_size, linestyle in reference_lines:
+                reference_mean = np.mean(reference_by_size[size])
+                ax.axvline(
+                    reference_mean,
+                    color=color,
+                    linestyle=linestyle,
+                    linewidth=1.8,
+                    label=f"{LABELS[size]} {name}={reference_mean:.4g}",
+                )
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Number of seeds")
     ax.set_title(title)
-    ax.legend()
+    if axis_limits is not None:
+        ax.set_xlim(*axis_limits)
+    ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1))
     ax.grid(axis="y", alpha=0.3)
-    plt.tight_layout()
+    fig.tight_layout(rect=(0, 0, 0.77, 1))
     plt.show()
 
 
 # 6.1: Distribution of accuracy across seeds
 plot_histograms(
     "accuracy", f"Cable type accuracy across {N_SIMULATIONS} random splits",
-    "Accuracy", bins=50
+    "Accuracy", bins=50,
+    reference_lines=[
+        ("lower baseline", lower_baseline_by_size, ":"),
+        ("upper reference", upper_baseline_by_size, "-.")
+    ],
 )
 
 # 6.2: Bias per cable type (predicted share - actual share)

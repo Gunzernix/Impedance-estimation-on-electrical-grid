@@ -1,0 +1,497 @@
+#01_training_and_validation.py
+# ==================================================
+# Cable type reconstruction - Monte Carlo validation
+# ==================================================
+# For each seed:
+#   1. Split the known segments into training (Y) and test (X) data
+#   2. Estimate P(C_i | C_{i-1}) with MLE on Y only
+#   3. Reconstruct X (and the truly unknown segments) by sampling from the
+#      estimated probability distributions, following the chain from the root
+#   4. Evaluate on X
+# Finally the metrics are summarised across all seeds.
+
+import numpy as np
+import pandas as pd
+from pathlib import Path
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score, confusion_matrix,
+)
+
+
+# --------------------------------------------------
+# Settings
+# --------------------------------------------------
+
+TEST_SIZES = (0.65, 0.40, 0.15)
+N_SIMULATIONS = 1000          # number of seeds
+BASE_SEED = 0                # seeds = BASE_SEED, ..., BASE_SEED + N_SIMULATIONS - 1
+
+# Labels that are NOT real cable types (compared in lower case)
+invalid_labels = {"asset", "unknown", "not available"}
+
+# True : segments without usable transition data get the most common training type
+# False: such segments are left unreconstructed
+USE_FALLBACK = True
+
+
+# --------------------------------------------------
+# Step 1: Load files
+# --------------------------------------------------
+base_path = Path("100topologier")
+
+grid_folders = sorted(
+    folder for folder in base_path.iterdir()
+    if folder.is_dir()
+    and (folder / "segments.csv").exists()
+    and (folder / "edges.csv").exists()
+    and (folder / "nodes.csv").exists()
+)
+
+print(f"Found {len(grid_folders)} complete topologies")
+
+all_segments, all_edges, all_nodes = [], [], []
+
+for folder in grid_folders:
+    edges = pd.read_csv(folder / "edges.csv")
+    segments = pd.read_csv(folder / "segments.csv")
+    nodes = pd.read_csv(folder / "nodes.csv")
+
+    grid_id = folder.name.replace("grid_", "")
+    segments["grid_id"] = grid_id
+    edges["grid_id"] = grid_id
+    nodes["grid_id"] = grid_id
+
+    all_segments.append(segments)
+    all_edges.append(edges)
+    all_nodes.append(nodes)
+
+all_segments = pd.concat(all_segments, ignore_index=True)
+all_edges = pd.concat(all_edges, ignore_index=True)
+all_nodes = pd.concat(all_nodes, ignore_index=True)
+
+
+# --------------------------------------------------
+# Step 1.1: Known and unknown cable types
+# --------------------------------------------------
+# "Unknown" is defined ONCE; "known" is its complement.
+
+unknown_mask = (
+    all_segments["type_description_raw"].isna()
+    | all_segments["type_description_raw"]
+        .astype(str).str.strip().str.lower().isin(invalid_labels)
+    | (all_segments["description_status"] == "unknown")
+)
+
+n_total = len(all_segments)
+known_idx = np.where(~unknown_mask.to_numpy())[0]
+
+print(f"\nTotal segments:   {n_total}")
+print(f"Known segments:   {len(known_idx)}")
+print(f"Unknown segments: {int(unknown_mask.sum())}")
+
+# Cable types and integer codes (-1 = unknown)
+cable_types = sorted(
+    all_segments.loc[~unknown_mask, "type_description_raw"].unique()
+)
+K = len(cable_types)
+type_pos = {t: i for i, t in enumerate(cable_types)}
+
+code = (
+    all_segments["type_description_raw"].map(type_pos)
+    .where(~unknown_mask, -1)
+    .fillna(-1)
+    .astype(int)
+    .to_numpy()
+)
+
+# Arrays used for impedance evaluation
+length_arr = all_segments["length_m"].to_numpy(dtype=float)
+r_arr = all_segments["r_raw"].to_numpy(dtype=float)
+x_arr = all_segments["x_raw"].to_numpy(dtype=float)
+
+
+# --------------------------------------------------
+# Step 2: Network structure (independent of the seed, built once)
+# --------------------------------------------------
+
+if all_segments.duplicated(["grid_id", "edge_id", "position"]).any():
+    raise ValueError("Segment identifiers are not unique.")
+
+index_by_key = {
+    key: i for i, key in enumerate(
+        zip(all_segments["grid_id"], all_segments["edge_id"], all_segments["position"])
+    )
+}
+
+edge_sequences = {}
+directed_edges = []
+
+for grid_id in all_edges["grid_id"].unique():
+
+    edges = all_edges[all_edges["grid_id"] == grid_id]
+    nodes = all_nodes[all_nodes["grid_id"] == grid_id]
+    segments = all_segments[all_segments["grid_id"] == grid_id]
+
+    root_nodes = nodes[nodes["is_root"] == True]["node_id"].tolist()
+    if len(root_nodes) != 1:
+        raise ValueError(f"Topology {grid_id} has {len(root_nodes)} root nodes.")
+    root = root_nodes[0]
+
+    adjacency = {}
+    for edge in edges.itertuples():
+        adjacency.setdefault(edge.from_node, []).append((edge.to_node, edge.edge_id))
+        adjacency.setdefault(edge.to_node, []).append((edge.from_node, edge.edge_id))
+
+    # BFS from the root
+    visited = {root}
+    queue = [root]
+    while queue:
+        current = queue.pop(0)
+        for nxt, edge_id in adjacency.get(current, []):
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            queue.append(nxt)
+            directed_edges.append({
+                "grid_id": grid_id, "edge_id": edge_id,
+                "parent_node": current, "child_node": nxt,
+            })
+
+    if len(visited) != len(nodes):
+        raise ValueError(f"Topology {grid_id} is not fully connected.")
+
+    for edge in edges.itertuples():
+        edge_segments = segments[segments["edge_id"] == edge.edge_id]
+        edge_sequences[(grid_id, edge.edge_id)] = edge_segments.sort_values("position")
+
+directed_edges = pd.DataFrame(directed_edges)
+
+# Reverse segment order when the edge points against the root direction
+for edge in directed_edges.itertuples():
+    key = (edge.grid_id, edge.edge_id)
+    original_edge = all_edges[
+        (all_edges["grid_id"] == edge.grid_id)
+        & (all_edges["edge_id"] == edge.edge_id)
+    ].iloc[0]
+    if edge.parent_node == original_edge["to_node"]:
+        edge_sequences[key] = edge_sequences[key].sort_values("position", ascending=False)
+
+incoming_edge = {
+    (row.grid_id, row.child_node): row.edge_id
+    for row in directed_edges.itertuples()
+}
+
+
+# --------------------------------------------------
+# Step 2.1: Processing order and previous segment
+# --------------------------------------------------
+# order[k]  : segment index, in BFS order from the root
+# prev[k]   : index of its previous segment (-1 = none)
+
+order, prev = [], []
+
+for edge in directed_edges.itertuples():
+    g, e = edge.grid_id, edge.edge_id
+    positions = edge_sequences[(g, e)]["position"].tolist()
+
+    # Last segment on the edge entering this edge
+    parent_last = -1
+    parent_edge_id = incoming_edge.get((g, edge.parent_node))
+    if parent_edge_id is not None:
+        parent_seq = edge_sequences[(g, parent_edge_id)]
+        if len(parent_seq) > 0:
+            parent_last = index_by_key[(g, parent_edge_id, parent_seq["position"].iloc[-1])]
+
+    for i, pos in enumerate(positions):
+        order.append(index_by_key[(g, e, pos)])
+        prev.append(index_by_key[(g, e, positions[i - 1])] if i > 0 else parent_last)
+
+order = np.array(order)
+prev = np.array(prev)
+has_prev = prev >= 0
+prev_safe = np.where(has_prev, prev, 0)
+
+print(f"Segments in processing order: {len(order)} / {n_total}")
+
+
+# --------------------------------------------------
+# Step 3: One simulation (one seed)
+# --------------------------------------------------
+
+def run_one_seed(seed, test_size):
+
+    # 3.1: Split known segments into training (Y) and test (X)
+    train_idx, test_idx = train_test_split(
+        known_idx, test_size=test_size, random_state=seed, shuffle=True
+    )
+    is_train = np.zeros(n_total, dtype=bool)
+    is_train[train_idx] = True
+
+    # 3.2: Count transitions where BOTH segments are in the training set
+    m = has_prev & is_train[order] & is_train[prev_safe[np.arange(len(order))]]
+    counts = np.zeros((K, K))
+    np.add.at(counts, (code[prev[m]], code[order[m]]), 1)
+
+    # 3.3: MLE: P(C_i | C_{i-1}); rows without data stay NaN
+    row_tot = counts.sum(axis=1, keepdims=True)
+    P = np.divide(counts, row_tot, out=np.full_like(counts, np.nan), where=row_tot > 0)
+    row_ok = ~np.isnan(P).all(axis=1)
+    P0 = np.nan_to_num(P)
+
+    # Overall training distribution (fallback)
+    train_dist = np.bincount(code[train_idx], minlength=K) / len(train_idx)
+    majority = int(np.argmax(train_dist))
+
+    # 3.4: Reconstruct in BFS order by sampling from each probability vector
+    resolved = np.where(is_train, code, -1)
+    pred = np.full(n_total, -1)
+    prediction_rng = np.random.default_rng(seed + 1_000_000)
+
+    for cur, prv in zip(order, prev):
+
+        if is_train[cur]:
+            continue
+
+        pc = resolved[prv] if prv >= 0 else -1
+
+        if pc >= 0 and row_ok[pc]:
+            p = P0[pc]
+        elif USE_FALLBACK:
+            p = train_dist
+        else:
+            continue
+
+        # Draw one cable type according to the estimated probabilities.
+        k = int(prediction_rng.choice(K, p=p))
+        resolved[cur] = k
+        pred[cur] = k
+
+    # 3.5: Evaluate on the test set (only reconstructed segments)
+    te = test_idx[pred[test_idx] >= 0]
+    y_true, y_pred = code[te], pred[te]
+    labels = list(range(K))
+
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    pred_n, act_n = cm.sum(axis=0), cm.sum(axis=1)
+
+    bias_cls = pred_n / len(te) - act_n / len(te)
+
+    # 3.6: Impedance error (constants estimated from the training set only)
+    v = is_train & (length_arr > 0) & (r_arr > 0) & (x_arr > 0)
+    cnt = np.bincount(code[v], minlength=K)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r_const = np.divide(
+            np.bincount(code[v], weights=(r_arr / length_arr)[v], minlength=K),
+            cnt, out=np.full(K, np.nan), where=cnt > 0)
+        x_const = np.divide(
+            np.bincount(code[v], weights=(x_arr / length_arr)[v], minlength=K),
+            cnt, out=np.full(K, np.nan), where=cnt > 0)
+
+    r_hat = r_const[y_pred] * length_arr[te]
+    x_hat = x_const[y_pred] * length_arr[te]
+    ok = (
+        (length_arr[te] > 0) & ~np.isnan(r_arr[te]) & ~np.isnan(x_arr[te])
+        & ~np.isnan(r_hat) & ~np.isnan(x_hat)
+    )
+    mse_r = np.mean((r_hat[ok] - r_arr[te][ok]) ** 2)
+    mse_x = np.mean((x_hat[ok] - x_arr[te][ok]) ** 2)
+
+    metrics = {
+        "seed": seed,
+        "n_test": len(test_idx),
+        "coverage": len(te) / len(test_idx),
+        "accuracy": accuracy_score(y_true, y_pred),
+        "baseline_accuracy": np.mean(y_true == majority),   # always guess most common type
+        "mse_r": mse_r,
+        "mse_x": mse_x,
+    }
+
+    return metrics, bias_cls, cm
+# --------------------------------------------------
+# Step 4: Monte Carlo loops for each test size
+# --------------------------------------------------
+
+seeds = range(BASE_SEED, BASE_SEED + N_SIMULATIONS)
+metrics_by_size = {}
+bias_by_size = {}
+cm_by_size = {}
+per_class_by_size = {}
+
+for test_size in TEST_SIZES:
+    print(f"\\nRunning {N_SIMULATIONS} simulations with TEST_SIZE={test_size:.0%}")
+    results, bias_list = [], []
+    cm_total = np.zeros((K, K))
+
+    for seed in seeds:
+        metrics, b_cls, cm = run_one_seed(seed, test_size)
+        results.append(metrics)
+        bias_list.append(b_cls)
+        cm_total += cm
+
+    metrics_df = pd.DataFrame(results).set_index("seed")
+    bias_df = pd.DataFrame(bias_list, index=list(seeds), columns=cable_types)
+
+    metrics_by_size[test_size] = metrics_df
+    bias_by_size[test_size] = bias_df
+    cm_by_size[test_size] = cm_total
+
+    print(f"Ran {N_SIMULATIONS} simulations")
+    print(f"Mean test-set size: {metrics_df['n_test'].mean():.1f}")
+    evaluated_n = (metrics_df["n_test"] * metrics_df["coverage"]).round()
+    print(f"Mean evaluated test segments: {evaluated_n.mean():.1f}")
+    print(f"Mean coverage: {metrics_df['coverage'].mean():.1%}")
+
+    summary = pd.DataFrame({
+        "mean": metrics_df.mean(),
+        "std": metrics_df.std(ddof=1),
+        "min": metrics_df.min(),
+        "p2.5": metrics_df.quantile(0.025),
+        "median": metrics_df.median(),
+        "p97.5": metrics_df.quantile(0.975),
+        "max": metrics_df.max(),
+    })
+    summary["ci95_mean_halfwidth"] = 1.96 * summary["std"] / np.sqrt(N_SIMULATIONS)
+    pd.set_option("display.float_format", lambda v: f"{v:.6f}")
+    pd.set_option("display.width", 200)
+
+    print(f"\\n=== Summary for TEST_SIZE={test_size:.0%} ===")
+    print(summary.loc[
+        ["accuracy", "baseline_accuracy"],
+        ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
+    ])
+    print("\\n=== Impedance error ===")
+    cols = ["mse_r", "mse_x"]
+    print(summary.loc[
+        cols, ["mean", "std", "min", "median", "max", "ci95_mean_halfwidth"]
+    ].to_string(float_format=lambda v: f"{v:.4e}"))
+
+    gain = metrics_df["accuracy"] - metrics_df["baseline_accuracy"]
+    print(
+        f"\\nAccuracy gain over majority-class baseline: "
+        f"{gain.mean() * 100:.2f} pp (std {gain.std(ddof=1) * 100:.2f} pp)"
+    )
+
+    per_class_by_size[test_size] = pd.DataFrame({
+        "bias_mean": bias_df.mean(),
+        "bias_std": bias_df.std(ddof=1),
+        "total_test_support": cm_total.sum(axis=1).astype(int),
+    })
+    print(f"\\n=== Per cable type for TEST_SIZE={test_size:.0%} ===")
+    print(per_class_by_size[test_size].sort_values(
+        "total_test_support", ascending=False
+    ))
+
+
+# --------------------------------------------------
+# Step 6: Visualisation
+# --------------------------------------------------
+
+COLORS = {0.65: "#0072B2", 0.40: "#D55E00", 0.15: "#009E73"}
+LABELS = {size: f"TEST_SIZE={size:.0%}" for size in TEST_SIZES}
+
+
+def plot_histograms(column, title, xlabel, bins=50):
+    """Overlay all test sizes with common histogram bin edges."""
+    values_by_size = {
+        size: metrics_by_size[size][column].to_numpy(dtype=float)
+        for size in TEST_SIZES
+    }
+    finite_values = [v[np.isfinite(v)] for v in values_by_size.values()
+                     if np.isfinite(v).any()]
+    if not finite_values:
+        return
+    bin_edges = np.histogram_bin_edges(np.concatenate(finite_values), bins=bins)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for size in TEST_SIZES:
+        values = values_by_size[size]
+        values = values[np.isfinite(values)]
+        if len(values) == 0:
+            continue
+        color = COLORS[size]
+        mean = values.mean()
+        ax.hist(values, bins=bin_edges, color=color, alpha=0.28,
+                edgecolor=color, label=f"{LABELS[size]} (mean={mean:.4g})")
+        ax.axvline(mean, color=color, linestyle="--", linewidth=1.8)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Number of seeds")
+    ax.set_title(title)
+    ax.legend()
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
+
+# 6.1: Distribution of accuracy across seeds
+plot_histograms(
+    "accuracy", f"Cable type accuracy across {N_SIMULATIONS} random splits",
+    "Accuracy", bins=50
+)
+
+# 6.2: Bias per cable type (predicted share - actual share)
+actual_type_counts = np.bincount(code[known_idx], minlength=K)
+class_order = sorted(
+    cable_types,
+    key=lambda t: actual_type_counts[type_pos[t]],
+    reverse=True,
+)
+y_positions = np.arange(K)
+offsets = np.linspace(-0.22, 0.22, len(TEST_SIZES))
+fig, ax = plt.subplots(figsize=(12, max(7, K * 0.45)))
+for size_i, size in enumerate(TEST_SIZES):
+    pc = per_class_by_size[size].reindex(class_order)
+    ax.errorbar(pc["bias_mean"], y_positions + offsets[size_i],
+                xerr=pc["bias_std"].fillna(0), fmt="o", capsize=3,
+                color=COLORS[size], label=LABELS[size])
+ax.axvline(0, color="black", linewidth=0.8)
+ax.set_yticks(y_positions, [
+    f"{t} (n={actual_type_counts[type_pos[t]]})" for t in class_order
+])
+ax.invert_yaxis()
+ax.set_xlabel("Bias (predicted share - actual share)")
+ax.set_ylabel("Cable type")
+ax.set_title("Bias per cable type across test sizes")
+ax.legend()
+ax.grid(axis="x", alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+# 6.3: Show each confusion matrix in its own figure
+matrix_indices = [type_pos[t] for t in class_order]
+matrix_y_labels = [
+    f"({i}) {t} (n={actual_type_counts[type_pos[t]]})"
+    for i, t in enumerate(class_order, start=1)
+]
+matrix_x_labels = [
+    f"({i})" for i in range(1, K + 1)
+]
+for size in TEST_SIZES:
+    cm_total = cm_by_size[size]
+    cm_total = cm_total[np.ix_(matrix_indices, matrix_indices)]
+    row_sums = cm_total.sum(axis=1, keepdims=True)
+    cm_norm = np.divide(cm_total, row_sums, out=np.zeros_like(cm_total),
+                        where=row_sums > 0)
+    fig, ax = plt.subplots(figsize=(max(10, K * 0.8), max(8, K * 0.65)))
+    im = ax.imshow(cm_norm, cmap="Blues", vmin=0, vmax=1)
+    for i in range(K):
+        for j in range(K):
+            if cm_norm[i, j] >= 0.05:
+                ax.text(j, i, f"{cm_norm[i, j]:.2f}", ha="center",
+                        va="center", fontsize=8)
+    ax.set_xticks(range(K), matrix_x_labels, rotation=45, ha="right")
+    ax.set_yticks(range(K), matrix_y_labels)
+    ax.set_xlabel("Predicted cable type")
+    ax.set_ylabel("Actual cable type")
+    ax.set_title(f"Confusion matrix, {LABELS[size]} (all seeds, row-normalised)")
+    fig.colorbar(im, ax=ax, label="Share of actual type")
+    plt.tight_layout()
+    plt.show()
+
+
+# 6.4: MSE for resistance and reactance
+plot_histograms("mse_r", "MSE of resistance across seeds",
+                "MSE resistance (ohm^2)", bins=50)
+plot_histograms("mse_x", "MSE of reactance across seeds",
+                "MSE reactance (ohm^2)", bins=50)

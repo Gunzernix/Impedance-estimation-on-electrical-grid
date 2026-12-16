@@ -26,7 +26,6 @@ from sklearn.metrics import (
 # --------------------------------------------------
 
 TEST_SIZES = (0.65, 0.40, 0.15)
-SMALL_TEST_SIZE = 0.005      # separate reference with only 0.5% held out
 N_SIMULATIONS = 1000          # number of seeds
 BASE_SEED = 0                # seeds = BASE_SEED, ..., BASE_SEED + N_SIMULATIONS - 1
 
@@ -112,6 +111,18 @@ code = (
 length_arr = all_segments["length_m"].to_numpy(dtype=float)
 r_arr = all_segments["r_raw"].to_numpy(dtype=float)
 x_arr = all_segments["x_raw"].to_numpy(dtype=float)
+
+# Fixed RMS reference from the known, actual cable impedances for NRMSE.
+known_impedance_valid = (
+    (length_arr[known_idx] > 0)
+    & np.isfinite(r_arr[known_idx])
+    & np.isfinite(x_arr[known_idx])
+)
+if known_impedance_valid.any():
+    r_reference_rms = np.sqrt(np.mean(r_arr[known_idx][known_impedance_valid] ** 2))
+    x_reference_rms = np.sqrt(np.mean(x_arr[known_idx][known_impedance_valid] ** 2))
+else:
+    r_reference_rms = x_reference_rms = np.nan
 
 
 # --------------------------------------------------
@@ -500,6 +511,30 @@ for test_size in TEST_SIZES:
         cols, ["mean", "std", "ci95_lower", "ci95_upper"]
     ].to_string(float_format=lambda v: f"{v:.4e}"))
 
+    # Average the per-split RMSE values and normalize by the fixed RMS reference.
+    rmse_r = np.sqrt(metrics_df["mse_r"].dropna())
+    rmse_x = np.sqrt(metrics_df["mse_x"].dropna())
+    nrmse_r = (
+        100 * rmse_r.mean() / r_reference_rms
+        if np.isfinite(r_reference_rms) and r_reference_rms > 0 else np.nan
+    )
+    nrmse_x = (
+        100 * rmse_x.mean() / x_reference_rms
+        if np.isfinite(x_reference_rms) and x_reference_rms > 0 else np.nan
+    )
+    print(
+        f"Resistance: RMSE={rmse_r.mean():.4e} +/- {rmse_r.std(ddof=1):.4e} ohm; "
+        f"NRMSE={nrmse_r:.2f}%"
+    )
+    print(
+        f"Reactance:  RMSE={rmse_x.mean():.4e} +/- {rmse_x.std(ddof=1):.4e} ohm; "
+        f"NRMSE={nrmse_x:.2f}%"
+    )
+    print(
+        f"Reference RMS: resistance={r_reference_rms:.4g} ohm, "
+        f"reactance={x_reference_rms:.4g} ohm"
+    )
+
     per_class_by_size[test_size] = pd.DataFrame({
         "bias_mean": bias_df.mean(),
         "bias_std": bias_df.std(ddof=1),
@@ -511,33 +546,12 @@ for test_size in TEST_SIZES:
     ))
 
 
-# Separate reference: evaluate the model while holding out only 0.5%.
-small_test_accuracy = []
-small_test_sizes = []
-for seed in seeds:
-    small_metrics, _, _, small_test_idx, _ = run_one_seed(
-        seed,
-        SMALL_TEST_SIZE,
-        calculate_impedance=False,
-    )
-    small_test_accuracy.append(small_metrics["accuracy"])
-    small_test_sizes.append(len(small_test_idx))
-
-print(
-    f"\\nTEST_SIZE={SMALL_TEST_SIZE:.1%}: "
-    f"mean held-out segments={np.mean(small_test_sizes):.1f}, "
-    f"mean accuracy={np.mean(small_test_accuracy):.2%}"
-)
-
-
 # --------------------------------------------------
 # Step 6: Visualisation
 # --------------------------------------------------
 
 COLORS = {0.65: "#0072B2", 0.40: "#D55E00", 0.15: "#009E73"}
 LABELS = {size: f"TEST_SIZE={size:.0%}" for size in TEST_SIZES}
-COLORS[SMALL_TEST_SIZE] = "#CC79A7"
-LABELS[SMALL_TEST_SIZE] = f"TEST_SIZE={SMALL_TEST_SIZE:.1%}"
 
 
 def plot_histograms(values_by_size, title, xlabel, bins=50):
